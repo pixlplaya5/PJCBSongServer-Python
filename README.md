@@ -17,8 +17,22 @@ cd PJCBSongServer-Python
 ```
 pip install -r requirements.txt
 ```
+Note: You may get an `externally-managed-environment` error when running the first code snippet.
+
+To suppress this, use this code snippet to use a virtual environment instead:
+```
+sudo apt install python3-full (replace with your distro package manager with equivalent package name)
+python3 -m venv /path/to/your/venv
+/path/to/your/venv/bin/pip install -r requirements.txt
+```
 4. Run
+
+(no virtual environment)
 ```
 python server.py
 ```
-First-time setup and endpoints should be similar to the [Windows](https://github.com/pixlplaya5/PJCBSongServer) version.
+(with virtual environment)
+```
+/path/to/your/venv/bin/python server.py
+```
+First-time setup and endpoints should match the [Windows](https://github.com/pixlplaya5/PJCBSongServer) version.
