@@ -1,2 +1,24 @@
 # PJCBSongServer-Python
 REST API backend server for Project CloBeats, recreated in Python
+
+## Installation
+### Prerequisites
+- Python 3.10 or newer
+### Install
+1. Clone the repository
+```
+git clone https://github.com/pixlplaya5/PJCBSongServer-Python.git
+```
+2. Change directory
+```
+cd PJCBSongServer-Python
+```
+3. Install requirements
+```
+pip install -r requirements.txt
+```
+4. Run
+```
+python server.py
+```
+First-time setup and endpoints should be similar to the [Windows](https://github.com/pixlplaya5/PJCBSongServer) version.
