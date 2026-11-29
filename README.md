@@ -36,3 +36,9 @@ python server.py
 /path/to/your/venv/bin/python server.py
 ```
 First-time setup and endpoints should match the [Windows](https://github.com/pixlplaya5/PJCBSongServer) version.
+## Extra Endpoints
+| HTTP Method | URI Endpoint | Permission | Meaning |
+| ----------- | ------------ | ---------- | ----- |
+| GET | /docs | Public | Shows interactive endpoint controls via Swagger UI |
+### UI demo
+![Swagger UI Screenshot](/swagger_ui_dark.jpg)
