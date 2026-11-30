@@ -32,7 +32,8 @@ from typing import Optional
 from urllib.parse import urlparse
 import stat
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 import jwt
@@ -94,6 +95,7 @@ def load_or_setup_settings() -> dict:
                 and isinstance(settings.get("JwtKey"), str)
                 and valid_jwt_key(settings["JwtKey"])
                 and bool(settings.get("AdminUsername", "").strip())
+                and bool(settings.get("AdminPwdHash", "").strip())
                 and bool(settings.get("DataDirectory", "").strip())
                 and int(settings.get("AllocatedDataSizeBytes", 0)) > 0
                 and Path(settings["DataDirectory"]).is_dir()
@@ -145,8 +147,17 @@ def load_or_setup_settings() -> dict:
     while True:
         username = input("\nAdministrator username: ").strip().lower()
         if len(username) <= 254:
+            print("Please enter a valid username.")
             break
-        print("Please enter a valid username.")
+        
+
+    while True:
+        pwd_unhashed = input("\nAdministrator password: ").strip()
+        if len(pwd_unhashed) <= 254:
+            print("Please enter a valid password.")
+            break
+        else:
+            pwd_hashed = hash_password(pwd_unhashed)
 
     print("\nServer listening address")
     print("Default: http://127.0.0.1:5080")
@@ -167,12 +178,15 @@ def load_or_setup_settings() -> dict:
         "ListenUrl": listen_url,
         "JwtKey": base64.b64encode(secrets.token_bytes(48)).decode("ascii"),
         "AdminUsername": username,
+        "AdminPwdHash": pwd_hashed,
     }
     save_settings(settings)
     print("\nSetup completed!")
     print(f"Settings: {SETTINGS_PATH}")
     print(f"Data:     {data_dir}")
     print(f"Listen:   {listen_url}")
+    print(f"Admin username: {username}")
+    print(f"Admin password: {pwd_unhashed}")
     print("\nYour JWT signing key was generated and saved as a random value in the settings file.")
     print("Keep the settings file private and back it up securely.\n")
     return settings
@@ -374,7 +388,47 @@ class AuthRequest(BaseModel):
     password: Optional[str] = None
 
 
-app = FastAPI(title="Project CloBeats Server", docs_url="/docs", redoc_url=None)
+app = FastAPI(
+    title="Project CloBeats Server",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
+def require_docs_auth(authorization: Optional[str] = Header(default=None)):
+    unauthorized = HTTPException(
+        status_code=401,
+        headers={"WWW-Authenticate": 'Basic realm="Project CloBeats API", charset="UTF-8"'},
+    )
+    if not authorization or not authorization.lower().startswith("basic "):
+        raise unauthorized
+    try:
+        decoded = base64.b64decode(authorization[6:].strip(), validate=True).decode("utf-8")
+        username, separator, password = decoded.partition(":")
+        if not separator:
+            raise ValueError("Invalid Basic credentials.")
+    except (ValueError, UnicodeDecodeError):
+        raise unauthorized
+
+    username_matches = hmac.compare_digest(
+        username.strip().casefold().encode("utf-8"),
+        settings["AdminUsername"].casefold().encode("utf-8"),
+    )
+    password_matches = verify_password(password, settings["AdminPwdHash"])
+    if not (username_matches and password_matches):
+        raise unauthorized
+
+
+@app.get("/openapi.json", include_in_schema=False)
+def openapi_schema(_: None = Depends(require_docs_auth)):
+    return JSONResponse(app.openapi())
+
+
+@app.get("/docs", include_in_schema=False, response_class=HTMLResponse)
+def docs(_: None = Depends(require_docs_auth)):
+    return get_swagger_ui_html(
+        openapi_url="/openapi.json",
+        title=f"{app.title} - Swagger UI",
+    )
 
 
 @app.on_event("startup")
