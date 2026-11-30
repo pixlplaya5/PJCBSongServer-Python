@@ -39,6 +39,6 @@ First-time setup and endpoints should match the [Windows](https://github.com/pix
 ## Extra Endpoints
 | HTTP Method | URI Endpoint | Permission | Meaning |
 | ----------- | ------------ | ---------- | ----- |
-| GET | /docs | Public | Shows interactive endpoint controls via Swagger UI |
+| GET | /docs | Public (password-protected) | Shows interactive endpoint controls via Swagger UI |
 ### UI demo
 ![Swagger UI Screenshot](/swagger_ui_dark.jpg)
