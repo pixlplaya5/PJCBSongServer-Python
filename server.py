@@ -28,14 +28,14 @@ import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Optional
+from typing import Literal, Optional
 from urllib.parse import urlparse
 import stat
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import jwt
 import uvicorn
 
@@ -103,6 +103,11 @@ def load_or_setup_settings() -> dict:
             )
             if not required:
                 raise ValueError("One or more settings are missing or invalid.")
+            if "MultiplayerMaxTickRate" not in settings:
+                settings["MultiplayerMaxTickRate"] = 10
+            tick_rate = settings["MultiplayerMaxTickRate"]
+            if isinstance(tick_rate, bool) or not isinstance(tick_rate, int) or not 1 <= tick_rate <= 60:
+                raise ValueError("MultiplayerMaxTickRate must be a whole number from 1 to 60.")
             print("Settings loaded successfully.")
             return settings
         except Exception as exc:
@@ -146,18 +151,32 @@ def load_or_setup_settings() -> dict:
 
     while True:
         username = input("\nAdministrator username: ").strip().lower()
-        if len(username) <= 254:
-            print("Please enter a valid username.")
+        if 5 <= len(username) <= 254:
             break
+        print("Please enter a username between 5 and 254 characters.")
         
 
     while True:
-        pwd_unhashed = input("\nAdministrator password: ").strip()
-        if len(pwd_unhashed) <= 254:
-            print("Please enter a valid password.")
+        raw_tick_rate = input(
+            "\nMaximum multiplayer tick rate in ticks per second (default 10): "
+        ).strip()
+        if not raw_tick_rate:
+            multiplayer_max_tick_rate = 10
             break
-        else:
+        try:
+            multiplayer_max_tick_rate = int(raw_tick_rate)
+            if 1 <= multiplayer_max_tick_rate <= 60:
+                break
+        except ValueError:
+            pass
+        print("Enter a whole number from 1 to 60, or press Enter for 10.")
+
+    while True:
+        pwd_unhashed = input("\nAdministrator password: ").strip()
+        if 12 <= len(pwd_unhashed) <= 128:
             pwd_hashed = hash_password(pwd_unhashed)
+            break
+        print("Please enter a password between 12 and 128 characters.")
 
     print("\nServer listening address")
     print("Default: http://127.0.0.1:5080")
@@ -179,6 +198,7 @@ def load_or_setup_settings() -> dict:
         "JwtKey": base64.b64encode(secrets.token_bytes(48)).decode("ascii"),
         "AdminUsername": username,
         "AdminPwdHash": pwd_hashed,
+        "MultiplayerMaxTickRate": multiplayer_max_tick_rate,
     }
     save_settings(settings)
     print("\nSetup completed!")
@@ -252,6 +272,29 @@ def initialize_database():
         );
         CREATE INDEX IF NOT EXISTS IX_TextPosts_Status ON TextPosts(Status);
         CREATE INDEX IF NOT EXISTS IX_TextPosts_Value ON TextPosts(Value);
+        CREATE TABLE IF NOT EXISTS MultiplayerRooms (
+            Id TEXT PRIMARY KEY,
+            RoomCode TEXT NOT NULL UNIQUE,
+            OwnerId TEXT NOT NULL,
+            Playlist TEXT NOT NULL,
+            IsPublic INTEGER NOT NULL,
+            CurrentSongIndex INTEGER NOT NULL DEFAULT 0,
+            PlaybackPositionMilliseconds INTEGER NOT NULL DEFAULT 0,
+            CreatedUtc TEXT NOT NULL,
+            FOREIGN KEY(OwnerId) REFERENCES Users(Id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS IX_MultiplayerRooms_Public
+            ON MultiplayerRooms(IsPublic, CreatedUtc);
+        CREATE TABLE IF NOT EXISTS MultiplayerPlayers (
+            RoomId TEXT NOT NULL,
+            UserId TEXT NOT NULL UNIQUE,
+            JoinedUtc TEXT NOT NULL,
+            LastSeen REAL NOT NULL,
+            NextTick REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY(RoomId, UserId),
+            FOREIGN KEY(RoomId) REFERENCES MultiplayerRooms(Id) ON DELETE CASCADE,
+            FOREIGN KEY(UserId) REFERENCES Users(Id) ON DELETE CASCADE
+        );
         """)
 
 
@@ -388,6 +431,24 @@ class AuthRequest(BaseModel):
     password: Optional[str] = None
 
 
+class MultiplayerTickRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    action: Literal["host", "join", "list", "tick", "leave"]
+    room_code: Optional[str] = Field(default=None, alias="roomCode", max_length=16)
+    playlist: Optional[list[str]] = Field(default=None, min_length=1, max_length=100)
+    is_public: bool = Field(default=False, alias="isPublic")
+    ticks_per_second: Optional[int] = Field(
+        default=None, alias="ticksPerSecond", ge=1, le=60
+    )
+    current_song_index: Optional[int] = Field(
+        default=None, alias="currentSongIndex", ge=0
+    )
+    playback_position_milliseconds: Optional[int] = Field(
+        default=None, alias="playbackPositionMilliseconds", ge=0
+    )
+
+
 app = FastAPI(
     title="Project CloBeats Server",
     docs_url=None,
@@ -458,6 +519,272 @@ def info():
         "dataUsed": get_directory_size(DATA_DIR),
         "dataLimit": int(settings["AllocatedDataSizeBytes"]),
     }
+
+
+MULTIPLAYER_PRESENCE_TIMEOUT_SECONDS = 30
+
+
+def cleanup_multiplayer_rooms(db: sqlite3.Connection, now: float) -> None:
+    db.execute(
+        "DELETE FROM MultiplayerPlayers WHERE LastSeen < ?",
+        (now - MULTIPLAYER_PRESENCE_TIMEOUT_SECONDS,),
+    )
+    db.execute("""
+        DELETE FROM MultiplayerRooms
+        WHERE NOT EXISTS (
+            SELECT 1 FROM MultiplayerPlayers
+            WHERE MultiplayerPlayers.RoomId=MultiplayerRooms.Id
+              AND MultiplayerPlayers.UserId=MultiplayerRooms.OwnerId
+        )
+    """)
+
+
+def multiplayer_room_payload(db: sqlite3.Connection, room_id: str) -> dict:
+    room = db.execute("""
+        SELECT MultiplayerRooms.*, Users.Username AS OwnerUsername
+        FROM MultiplayerRooms
+        JOIN Users ON Users.Id=MultiplayerRooms.OwnerId
+        WHERE MultiplayerRooms.Id=?
+    """, (room_id,)).fetchone()
+    if room is None:
+        raise HTTPException(status_code=404, detail="Multiplayer room not found.")
+
+    players = db.execute("""
+        SELECT Users.Id, Users.Username
+        FROM MultiplayerPlayers
+        JOIN Users ON Users.Id=MultiplayerPlayers.UserId
+        WHERE MultiplayerPlayers.RoomId=?
+        ORDER BY MultiplayerPlayers.JoinedUtc, Users.Username
+    """, (room_id,)).fetchall()
+    return {
+        "id": room["Id"],
+        "roomCode": room["RoomCode"],
+        "isPublic": bool(room["IsPublic"]),
+        "hostUserId": room["OwnerId"],
+        "hostUsername": room["OwnerUsername"],
+        "players": [{
+            "id": player["Id"],
+            "username": player["Username"],
+            "isHost": player["Id"] == room["OwnerId"],
+        } for player in players],
+        "playlist": json.loads(room["Playlist"]),
+        "currentSongIndex": room["CurrentSongIndex"],
+        "playbackPositionMilliseconds": room["PlaybackPositionMilliseconds"],
+    }
+
+
+def multiplayer_response(db: sqlite3.Connection, room_id: str, tick_rate: int) -> dict:
+    return {
+        "room": multiplayer_room_payload(db, room_id),
+        "ticksPerSecond": tick_rate,
+        "maximumTicksPerSecond": settings["MultiplayerMaxTickRate"],
+        "serverTimeUtc": utc_now().isoformat(),
+    }
+
+
+@app.post("/api/multiplayer/tick")
+def multiplayer_tick(
+    input: MultiplayerTickRequest,
+    authorization: Optional[str] = Header(default=None),
+):
+    user = require_user(authorization)
+    configured_tick_rate = settings["MultiplayerMaxTickRate"]
+    tick_rate = input.ticks_per_second or configured_tick_rate
+    if tick_rate > configured_tick_rate:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Requested tick rate exceeds the server maximum of {configured_tick_rate}.",
+        )
+
+    now = time.time()
+    with DB_LOCK, db_connection() as db:
+        cleanup_multiplayer_rooms(db, now)
+
+        if input.action == "list":
+            rooms = db.execute("""
+                SELECT MultiplayerRooms.Id, MultiplayerRooms.RoomCode,
+                       MultiplayerRooms.OwnerId, Users.Username AS OwnerUsername,
+                       MultiplayerRooms.Playlist, COUNT(MultiplayerPlayers.UserId) AS PlayerCount
+                FROM MultiplayerRooms
+                JOIN Users ON Users.Id=MultiplayerRooms.OwnerId
+                JOIN MultiplayerPlayers ON MultiplayerPlayers.RoomId=MultiplayerRooms.Id
+                WHERE MultiplayerRooms.IsPublic=1
+                GROUP BY MultiplayerRooms.Id
+                ORDER BY MultiplayerRooms.CreatedUtc
+            """).fetchall()
+            return {
+                "rooms": [{
+                    "id": room["Id"],
+                    "roomCode": room["RoomCode"],
+                    "hostUserId": room["OwnerId"],
+                    "hostUsername": room["OwnerUsername"],
+                    "playerCount": room["PlayerCount"],
+                    "playlist": json.loads(room["Playlist"]),
+                } for room in rooms],
+                "ticksPerSecond": tick_rate,
+                "maximumTicksPerSecond": configured_tick_rate,
+                "serverTimeUtc": utc_now().isoformat(),
+            }
+
+        membership = db.execute(
+            "SELECT RoomId FROM MultiplayerPlayers WHERE UserId=?", (user["id"],)
+        ).fetchone()
+
+        if input.action == "host":
+            if membership is not None:
+                raise HTTPException(status_code=409, detail="Leave your current room first.")
+            if input.playlist is None:
+                raise HTTPException(status_code=400, detail="A playlist of song IDs is required.")
+            if any(not valid_compact_guid(song_id) for song_id in input.playlist):
+                raise HTTPException(status_code=400, detail="Playlist contains an invalid song ID.")
+            playlist = [song_id.lower() for song_id in input.playlist]
+
+            unique_song_ids = set(playlist)
+            placeholders = ",".join("?" for _ in unique_song_ids)
+            songs = db.execute(
+                f"SELECT Id FROM Songs WHERE Status='Published' AND Id IN ({placeholders})",
+                tuple(unique_song_ids),
+            ).fetchall()
+            if {song["Id"] for song in songs} != unique_song_ids:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Every playlist song must be published on this server.",
+                )
+            current_song_index = input.current_song_index or 0
+            if current_song_index >= len(playlist):
+                raise HTTPException(status_code=400, detail="Current song index is outside the playlist.")
+            initial_position = input.playback_position_milliseconds or 0
+            current_song = db.execute(
+                "SELECT DurationMilliseconds FROM Songs WHERE Id=?",
+                (playlist[current_song_index],),
+            ).fetchone()
+            if initial_position > current_song["DurationMilliseconds"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Playback position exceeds the current song duration.",
+                )
+
+            room_id = uuid.uuid4().hex
+            room_code = secrets.token_hex(8).upper()
+            while db.execute(
+                "SELECT 1 FROM MultiplayerRooms WHERE RoomCode=?", (room_code,)
+            ).fetchone():
+                room_code = secrets.token_hex(8).upper()
+            db.execute("""
+                INSERT INTO MultiplayerRooms
+                    (Id, RoomCode, OwnerId, Playlist, IsPublic,
+                     CurrentSongIndex, PlaybackPositionMilliseconds, CreatedUtc)
+                VALUES(?,?,?,?,?,?,?,?)
+            """, (
+                room_id, room_code, user["id"], json.dumps(playlist),
+                int(input.is_public), current_song_index,
+                initial_position, utc_now().isoformat(),
+            ))
+            db.execute("""
+                INSERT INTO MultiplayerPlayers(RoomId, UserId, JoinedUtc, LastSeen, NextTick)
+                VALUES(?,?,?,?,?)
+            """, (room_id, user["id"], utc_now().isoformat(), now, now))
+            return multiplayer_response(db, room_id, tick_rate)
+
+        if input.action == "join":
+            if not input.room_code:
+                raise HTTPException(status_code=400, detail="A room code is required.")
+            room = db.execute(
+                "SELECT Id FROM MultiplayerRooms WHERE RoomCode=?",
+                (input.room_code.strip().upper(),),
+            ).fetchone()
+            if room is None:
+                raise HTTPException(status_code=404, detail="Multiplayer room not found.")
+            if membership is not None and membership["RoomId"] != room["Id"]:
+                raise HTTPException(status_code=409, detail="Leave your current room first.")
+            db.execute("""
+                INSERT INTO MultiplayerPlayers(RoomId, UserId, JoinedUtc, LastSeen, NextTick)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(UserId) DO UPDATE SET LastSeen=excluded.LastSeen
+            """, (room["Id"], user["id"], utc_now().isoformat(), now, now))
+            return multiplayer_response(db, room["Id"], tick_rate)
+
+        if membership is None:
+            raise HTTPException(status_code=404, detail="You are not in a multiplayer room.")
+        room_id = membership["RoomId"]
+
+        if input.action == "leave":
+            owner = db.execute(
+                "SELECT OwnerId FROM MultiplayerRooms WHERE Id=?", (room_id,)
+            ).fetchone()
+            if owner is not None and owner["OwnerId"] == user["id"]:
+                db.execute("DELETE FROM MultiplayerRooms WHERE Id=?", (room_id,))
+            else:
+                db.execute(
+                    "DELETE FROM MultiplayerPlayers WHERE RoomId=? AND UserId=?",
+                    (room_id, user["id"]),
+                )
+            return {"left": True}
+
+        player = db.execute("""
+            SELECT NextTick
+            FROM MultiplayerPlayers
+            WHERE RoomId=? AND UserId=?
+        """, (room_id, user["id"])).fetchone()
+        if player is None:
+            raise HTTPException(status_code=404, detail="You are not in a multiplayer room.")
+        if now < player["NextTick"]:
+            retry_after = max(1, int(player["NextTick"] - now + 0.999))
+            raise HTTPException(
+                status_code=429,
+                detail="Tick rate exceeded.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        room = db.execute(
+            "SELECT * FROM MultiplayerRooms WHERE Id=?", (room_id,)
+        ).fetchone()
+        if room is None:
+            raise HTTPException(status_code=404, detail="Multiplayer room not found.")
+        if user["id"] != room["OwnerId"] and (
+            input.current_song_index is not None
+            or input.playback_position_milliseconds is not None
+        ):
+            raise HTTPException(status_code=403, detail="Only the host can update playback.")
+
+        if user["id"] == room["OwnerId"]:
+            song_index = (
+                input.current_song_index
+                if input.current_song_index is not None
+                else room["CurrentSongIndex"]
+            )
+            playlist = json.loads(room["Playlist"])
+            if song_index >= len(playlist):
+                raise HTTPException(status_code=400, detail="Current song index is outside the playlist.")
+            playback_position = (
+                input.playback_position_milliseconds
+                if input.playback_position_milliseconds is not None
+                else 0 if input.current_song_index is not None
+                else room["PlaybackPositionMilliseconds"]
+            )
+            song = db.execute(
+                "SELECT DurationMilliseconds FROM Songs WHERE Id=? AND Status='Published'",
+                (playlist[song_index],),
+            ).fetchone()
+            if song is None:
+                raise HTTPException(status_code=409, detail="A playlist song is no longer available.")
+            if playback_position > song["DurationMilliseconds"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Playback position exceeds the current song duration.",
+                )
+            db.execute("""
+                UPDATE MultiplayerRooms
+                SET CurrentSongIndex=?, PlaybackPositionMilliseconds=?
+                WHERE Id=?
+            """, (song_index, playback_position, room_id))
+
+        db.execute("""
+            UPDATE MultiplayerPlayers
+            SET LastSeen=?, NextTick=?
+            WHERE RoomId=? AND UserId=?
+        """, (now, now + 1 / tick_rate, room_id, user["id"]))
+        return multiplayer_response(db, room_id, tick_rate)
 
 
 # REGISTER
