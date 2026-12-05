@@ -49,6 +49,81 @@ MAX_EXPANDED = 500 * 1024 * 1024
 JWT_ISSUER = "PJCBSongServer"
 JWT_AUDIENCE = "PJCB"
 
+# ---------------------------------------------------------------------------
+# Password hashing and JWT
+# ---------------------------------------------------------------------------
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    iterations = 210_000
+    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return "pbkdf2_sha256${}${}${}".format(
+        iterations,
+        base64.b64encode(salt).decode("ascii"),
+        base64.b64encode(derived).decode("ascii"),
+    )
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        algorithm, rounds, salt64, digest64 = stored.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        salt = base64.b64decode(salt64)
+        expected = base64.b64decode(digest64)
+        actual = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt, int(rounds)
+        )
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
+def create_token(user: sqlite3.Row) -> str:
+    now = utc_now()
+    payload = {
+        "sub": user["Id"],
+        "name": user["Username"],
+        "role": user["Role"],
+        "iss": JWT_ISSUER,
+        "aud": JWT_AUDIENCE,
+        "iat": now,
+        "exp": now + timedelta(hours=2),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+
+
+def current_user(authorization: Optional[str]) -> dict:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401)
+    token = authorization[7:].strip()
+    try:
+        payload = jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=["HS256"],
+            issuer=JWT_ISSUER,
+            audience=JWT_AUDIENCE,
+            leeway=30,
+        )
+        return {
+            "id": payload.get("sub"),
+            "username": payload.get("name"),
+            "role": payload.get("role"),
+        }
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401)
+
+
+def require_user(authorization: Optional[str]) -> dict:
+    return current_user(authorization)
+
+
+def require_admin(authorization: Optional[str]) -> dict:
+    user = current_user(authorization)
+    if user.get("role") != "Admin":
+        raise HTTPException(status_code=403)
+    return user
 
 # ---------------------------------------------------------------------------
 # First-run settings
@@ -317,81 +392,6 @@ def utc_text(value: Optional[str]) -> Optional[str]:
     return value
 
 
-# ---------------------------------------------------------------------------
-# Password hashing and JWT
-# ---------------------------------------------------------------------------
-
-def hash_password(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    iterations = 210_000
-    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
-    return "pbkdf2_sha256${}${}${}".format(
-        iterations,
-        base64.b64encode(salt).decode("ascii"),
-        base64.b64encode(derived).decode("ascii"),
-    )
-
-
-def verify_password(password: str, stored: str) -> bool:
-    try:
-        algorithm, rounds, salt64, digest64 = stored.split("$", 3)
-        if algorithm != "pbkdf2_sha256":
-            return False
-        salt = base64.b64decode(salt64)
-        expected = base64.b64decode(digest64)
-        actual = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), salt, int(rounds)
-        )
-        return hmac.compare_digest(actual, expected)
-    except Exception:
-        return False
-
-
-def create_token(user: sqlite3.Row) -> str:
-    now = utc_now()
-    payload = {
-        "sub": user["Id"],
-        "name": user["Username"],
-        "role": user["Role"],
-        "iss": JWT_ISSUER,
-        "aud": JWT_AUDIENCE,
-        "iat": now,
-        "exp": now + timedelta(hours=2),
-    }
-    return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
-
-
-def current_user(authorization: Optional[str]) -> dict:
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(status_code=401)
-    token = authorization[7:].strip()
-    try:
-        payload = jwt.decode(
-            token,
-            JWT_SECRET,
-            algorithms=["HS256"],
-            issuer=JWT_ISSUER,
-            audience=JWT_AUDIENCE,
-            leeway=30,
-        )
-        return {
-            "id": payload.get("sub"),
-            "username": payload.get("name"),
-            "role": payload.get("role"),
-        }
-    except jwt.PyJWTError:
-        raise HTTPException(status_code=401)
-
-
-def require_user(authorization: Optional[str]) -> dict:
-    return current_user(authorization)
-
-
-def require_admin(authorization: Optional[str]) -> dict:
-    user = current_user(authorization)
-    if user.get("role") != "Admin":
-        raise HTTPException(status_code=403)
-    return user
 
 
 # ---------------------------------------------------------------------------
