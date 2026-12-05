@@ -229,7 +229,13 @@ def load_or_setup_settings() -> dict:
         if 5 <= len(username) <= 254:
             break
         print("Please enter a username between 5 and 254 characters.")
-        
+
+    while True:
+            pwd_unhashed = input("\nAdministrator password: ").strip()
+            if 12 <= len(pwd_unhashed) <= 128:
+                pwd_hashed = hash_password(pwd_unhashed)
+                break
+            print("Please enter a password between 12 and 128 characters.")
 
     while True:
         raw_tick_rate = input(
@@ -246,12 +252,6 @@ def load_or_setup_settings() -> dict:
             pass
         print("Enter a whole number from 1 to 60, or press Enter for 10.")
 
-    while True:
-        pwd_unhashed = input("\nAdministrator password: ").strip()
-        if 12 <= len(pwd_unhashed) <= 128:
-            pwd_hashed = hash_password(pwd_unhashed)
-            break
-        print("Please enter a password between 12 and 128 characters.")
 
     print("\nServer listening address")
     print("Default: http://127.0.0.1:5080")
